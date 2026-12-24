@@ -63,21 +63,23 @@ sudo systemctl enable --now ball-bot
 
 > 注意 `ball-bot.service` 里的路径是 `/opt/ball-bot`，放别处要改。
 
-## 方案二：GitHub Actions（不买服务器）
+## 方案二：GitHub Actions（零成本，已在用）
 
-仓库里已带 `.github/workflows/bot.yml`：每 15 分钟在 GitHub 的 Ubuntu 机器上跑一轮 `node bot.js --once`，跑完即销毁，零成本。
+**已部署仓库：<https://github.com/pakho686/ball-bot>**（Public）
 
-1. 新建一个 GitHub 仓库（建议 **Private**，因为公开仓库会暴露代码）；
-2. 把项目推上去（`config.json` 里可以继续带账号密码，或删掉让下面 secret 生效）；
-3. 仓库 **Settings → Secrets and variables → Actions** 新建两个 secret：`BOT_USER`（账号）、`BOT_PASS`（密码）；
-4. **Actions** 页点一次 `Run workflow` 手动验证；之后每 15 分钟自动跑。
+- `.github/workflows/bot.yml`：每 15 分钟在 GitHub 的 Ubuntu 机器上跑一轮 `node bot.js --once`，跑完即销毁；
+- 账号密码不在仓库里：`config.json` 被 `.gitignore` 排除，工作流用 `cloud/config.cloud.json` 生成运行时配置，再用仓库 Secrets `BOT_USER` / `BOT_PASS` 注入；
+- 用 runner 自带的 `/usr/bin/google-chrome`，不下载 Chromium，每轮约 1 分钟；
+- 为什么用 Public：免费账号 Private 仓库每月只有 2000 分钟，每 15 分钟一轮会超（约 2880 分钟/月）；Public 仓库 Actions 分钟数不限。日志是公开的，但只有代币/买包/开包记录，不含密码。
+
+手动触发：仓库 **Actions → ball-bot → Run workflow**。
 
 注意：
 
 - GitHub 的定时任务**可能延迟几分钟**（官方已知抖动）。这不影响流程：每轮都会照常领币、领免费包、买当前货架上剩下的商品、开包；每个货架会被某一轮买到；
-- 每次都是干净的新机器，登录靠账号密码（脚本已支持 `BOT_USER` / `BOT_PASS` 环境变量），**不再需要 `profile/`**；
-- 每轮约 1～6 分钟，14 天内无仓库活动 GitHub 会自动停用定时任务（点一下即可恢复）；
-- 维护中那轮会以失败结束（红色 ❌），下次自动重试。
+- 每次都是干净的新机器，登录靠账号密码（`BOT_USER` / `BOT_PASS`），**不需要 `profile/`**；
+- 停服维护那轮会以失败结束（红色 ❌），下次自动重试；
+- 14 天内无仓库活动，GitHub 会自动停用定时任务（去 Actions 页点 Enable 即可恢复）。
 
 ## 三种方案怎么选
 
