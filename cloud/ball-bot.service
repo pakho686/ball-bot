@@ -1,0 +1,28 @@
+# 方案二（不用 Docker）：Node 常驻 + systemd 开机自启
+# 使用前把 /opt/ball-bot 改成你放项目的实际目录，把 User 改成你的系统用户（或 root）
+#
+# 安装：
+#   sudo cp cloud/ball-bot.service /etc/systemd/system/ball-bot.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now ball-bot
+# 查看：
+#   sudo systemctl status ball-bot
+#   tail -f /opt/ball-bot/logs/bot-$(date +%F).log
+
+[Unit]
+Description=Ball game auto bot (claim coins, buy packs, open packs)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/ball-bot
+ExecStart=/usr/bin/node /opt/ball-bot/bot.js
+Restart=always
+RestartSec=30
+Environment=TZ=Asia/Shanghai
+Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/ball-bot/ms-playwright
+Environment=BOT_BROWSER=/usr/bin/chromium
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,19 @@
+{
+  "url": "https://47.94.48.116/",
+  "intervalMinutes": 15,
+  "alignToShelfReset": true,
+  "minShelfWaitSec": 45,
+  "claimFreePacks": true,
+  "openPacks": true,
+  "openPacksMaxSeconds": 300,
+  "buyOrder": ["gold", "purple", "hero"],
+  "withinTier": "priceDesc",
+  "credentials": {
+    "username": "",
+    "password": ""
+  },
+  "profileDir": "profile",
+  "edgePath": "",
+  "headless": true,
+  "retryDelaySec": 300
+}

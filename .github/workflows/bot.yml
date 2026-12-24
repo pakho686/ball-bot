@@ -1,0 +1,46 @@
+name: ball-bot
+
+on:
+  schedule:
+    # 每 15 分钟一轮（GitHub 的定时任务可能延迟几分钟触发，bot 自己会处理货架倒计时）
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: ball-bot
+  cancel-in-progress: false
+
+jobs:
+  cycle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install deps
+        run: npm install --no-audit --no-fund
+
+      - name: Prepare config.json (password comes from secrets)
+        run: cp cloud/config.cloud.json config.json
+
+      - name: Pick browser
+        run: |
+          if [ -x /usr/bin/google-chrome ]; then
+            echo "BOT_BROWSER=/usr/bin/google-chrome" >> "$GITHUB_ENV"
+          elif [ -x /usr/bin/google-chrome-stable ]; then
+            echo "BOT_BROWSER=/usr/bin/google-chrome-stable" >> "$GITHUB_ENV"
+          else
+            npm install --no-save playwright@^1.66.1
+            npx playwright install --with-deps chromium
+          fi
+
+      - name: Run one cycle
+        env:
+          TZ: Asia/Shanghai
+          BOT_USER: ${{ secrets.BOT_USER }}
+          BOT_PASS: ${{ secrets.BOT_PASS }}
+        run: node bot.js --once

@@ -1,0 +1,15 @@
+{
+  "name": "ball1-market-bot",
+  "version": "1.0.0",
+  "private": true,
+  "description": "《我的球队！抽卡！》市场自动领币 + 购包小工具（Node + 本机 Edge）",
+  "main": "bot.js",
+  "scripts": {
+    "login": "node login.js",
+    "start": "node bot.js",
+    "once": "node bot.js --once"
+  },
+  "dependencies": {
+    "playwright-core": "^1.66.1"
+  }
+}

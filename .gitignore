@@ -1,0 +1,15 @@
+# 本地运行产物 / 含密码的文件，不进仓库
+node_modules/
+runtime/
+profile/
+logs/
+bot.lock
+stop.flag
+config.json
+cloud/bot-cloud.zip
+_gh/
+_stage/
+_unzip/
+*.png
+
+.workbuddy/

@@ -1,0 +1,18 @@
+# 在项目根目录执行：
+#   docker compose -f cloud/docker-compose.yml up -d --build
+# 查看日志：
+#   docker logs -f ball-bot
+
+services:
+  bot:
+    build:
+      context: ..
+      dockerfile: cloud/Dockerfile
+    image: ball-bot:latest
+    container_name: ball-bot
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Shanghai
+    volumes:
+      - ../logs:/app/logs
+      - ../profile:/app/profile
