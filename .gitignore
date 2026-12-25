@@ -29,3 +29,6 @@ cloudapp/settings.json.tmp
 .wbapp_*.genie
 
 .workbuddy/
+
+# 云端应用目录（含账号密码与 sharecode，绝不能进仓库）
+cloudapp/
