@@ -11,28 +11,86 @@ const fs = require('fs');
 const path = require('path');
 
 const ROOT = __dirname;
-const config = JSON.parse(fs.readFileSync(path.join(ROOT, 'config.json'), 'utf8'));
+const CONFIG_FILE = path.join(ROOT, 'config.json');
+const SETTINGS_FILE = path.join(ROOT, 'settings.json');
+const DAILY_FILE = path.join(ROOT, 'daily-open.json');
+const HEARTBEAT_FILE = path.join(ROOT, 'heartbeat.json');
+const baseCfg = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+let config = baseCfg;
+let RT = null;
 
 const IS_WIN = process.platform === 'win32';
-const CONFIG_EDGE = config.edgePath || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
+const CONFIG_EDGE = baseCfg.edgePath || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
 // 浏览器路径：云端（Linux/容器）用环境变量 BOT_BROWSER 或 Playwright 自带 Chromium
 const EDGE = process.env.BOT_BROWSER
   || (fs.existsSync(CONFIG_EDGE) ? CONFIG_EDGE : (IS_WIN ? CONFIG_EDGE : ''));
-// 云端可用环境变量覆盖账号密码（避免把密码写进仓库）
-if (process.env.BOT_USER) {
-  config.credentials = { username: process.env.BOT_USER, password: process.env.BOT_PASS || '' };
-}
-const PROFILE = path.isAbsolute(config.profileDir || 'profile')
-  ? config.profileDir
-  : path.join(ROOT, config.profileDir || 'profile');
+const PROFILE = path.isAbsolute(baseCfg.profileDir || 'profile')
+  ? baseCfg.profileDir
+  : path.join(ROOT, baseCfg.profileDir || 'profile');
 const LOG_DIR = path.join(ROOT, 'logs');
 const LOCK_FILE = path.join(ROOT, 'bot.lock');
 const STOP_FILE = path.join(ROOT, 'stop.flag');
 let ACTIVE_CTX = null;
 let STOPPING = false;
 
-const INTERVAL_MS = (Number(config.intervalMinutes) || 15) * 60 * 1000;
-const RETRY_MS = (Number(config.retryDelaySec) || 300) * 1000;
+const RETRY_MS = (Number(baseCfg.retryDelaySec) || 300) * 1000;
+
+function readJsonFile(file, fallback) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { return fallback; }
+}
+
+// 每轮开始时重新读取 config.json + settings.json（看板上改的买包清单 / 自动开卡，下一轮就生效）
+function loadRuntime() {
+  const cfg = readJsonFile(CONFIG_FILE, baseCfg) || baseCfg;
+  // 云端可用环境变量覆盖账号密码（避免把密码写进仓库）
+  if (process.env.BOT_USER) cfg.credentials = { username: process.env.BOT_USER, password: process.env.BOT_PASS || '' };
+  const s = readJsonFile(SETTINGS_FILE, {}) || {};
+  const pick = (k, d) => (s[k] !== undefined && s[k] !== null ? s[k] : (cfg[k] !== undefined && cfg[k] !== null ? cfg[k] : d));
+  const buyList = pick('buyList', null);
+  const rt = {
+    cfg,
+    buyList: Array.isArray(buyList) ? buyList.map(String) : null, // null=旧逻辑（金/紫/英雄），[]=一个都不买
+    autoOpen: !!pick('autoOpen', cfg.openPacks === true),
+    dailyCardLimit: Math.max(1, Number(pick('dailyCardLimit', 1888)) || 1888),
+    unlimitedBuyQty: Math.max(1, Number(pick('unlimitedBuyQty', 1)) || 1),
+    tickSeconds: Math.max(60, Number(pick('tickSeconds', 300)) || 300),
+    shelfPeriodMinutes: Math.max(5, Number(pick('shelfPeriodMinutes', 15)) || 15),
+    minShelfWaitSec: Number(pick('minShelfWaitSec', 45)) || 0,
+    claimFreePacks: pick('claimFreePacks', true) !== false,
+    alignToShelfReset: pick('alignToShelfReset', true) !== false,
+    openPacksMaxSeconds: Number(pick('openPacksMaxSeconds', 300)) || 300,
+  };
+  config = cfg;
+  RT = rt;
+  return rt;
+}
+
+/* ───────────────────────── 心跳 / 每日开卡记录 ───────────────────────── */
+
+function beat(step) {
+  try { fs.writeFileSync(HEARTBEAT_FILE, JSON.stringify({ at: Date.now(), pid: process.pid, step })); } catch (e) { /* ignore */ }
+}
+const todayStr = (d = new Date()) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+function saveDaily(d) {
+  d.updatedAt = Date.now();
+  try { fs.writeFileSync(DAILY_FILE, JSON.stringify(d, null, 2)); } catch (e) { /* ignore */ }
+}
+function loadDaily() {
+  let d = readJsonFile(DAILY_FILE, null);
+  const today = todayStr();
+  if (!d || d.date !== today) {
+    // 跨天：重置今日计数；保留上一份的“已开启包数 / 托盘快照”作为手动开包检测的基线
+    d = {
+      date: today,
+      botPacks: 0, botCards: 0, manualPacks: 0, manualCards: 0,
+      openedTotal: d && d.openedTotal != null ? d.openedTotal : null,
+      tray: d && Array.isArray(d.tray) ? d.tray : null,
+      lastBoughtRound: null, lastManualAt: null,
+    };
+    saveDaily(d);
+  }
+  return d;
+}
 
 /* ───────────────────────── 日志 ───────────────────────── */
 
@@ -243,33 +301,46 @@ const readState = (page) => page.evaluate(() => {
   };
 });
 
-const TIER_NAME = { gold: '金', purple: '紫', hero: '绿·英雄' };
+const TIER_NAME = { gold: '金', purple: '紫', hero: '绿·英雄', blue: '蓝·稀有', normal: '普通' };
 function tierOf(o) {
   if (/\bhero-offer\b/.test(o.cls)) return 'hero';
   if (/\bshelf-purple\b/.test(o.cls)) return 'purple';
   if (/\bshelf-gold\b/.test(o.cls)) return 'gold';
+  if (/\bshelf-blue\b/.test(o.cls)) return 'blue';
+  if (/\bshelf-normal\b/.test(o.cls)) return 'normal';
   return null;
 }
 
-function pickTargets(offers) {
-  const order = Array.isArray(config.buyOrder) && config.buyOrder.length ? config.buyOrder : ['gold', 'purple', 'hero'];
+// 买包清单：rt.buyList=数组 → 只买清单里点选的包（[]=不买）；null → 旧逻辑（金/紫/英雄）
+function pickTargets(offers, rt) {
+  const buyList = rt && Array.isArray(rt.buyList) ? rt.buyList : null;
+  const order = [].concat(
+    (rt && rt.cfg && Array.isArray(rt.cfg.buyOrder) && rt.cfg.buyOrder.length) ? rt.cfg.buyOrder : ['gold', 'purple', 'hero'],
+    ['blue', 'normal']
+  );
   const rank = (t) => { const i = order.indexOf(t); return i < 0 ? 99 : i; };
-  return offers
-    .filter((o) => !o.disabled && !/taken/.test(o.cls) && tierOf(o))
+  let pool;
+  if (buyList) pool = offers.filter((o) => buyList.includes(o.name));
+  else pool = offers.filter((o) => ['gold', 'purple', 'hero'].includes(tierOf(o)));
+  return pool
+    .filter((o) => !o.disabled && !/taken/.test(o.cls))
     .sort((a, b) => {
       const d = rank(tierOf(a)) - rank(tierOf(b));
       if (d) return d;
-      return config.withinTier === 'priceAsc' ? a.price - b.price : b.price - a.price;
+      return b.price - a.price;
     });
 }
 
 function shelfSummary(offers) {
-  const byTier = { gold: [], purple: [], hero: [] };
+  const byTier = { gold: [], purple: [], hero: [], blue: [], normal: [] };
   for (const o of offers) { const t = tierOf(o); if (t) byTier[t].push(o); }
-  const fmt = (arr) => arr.length
-    ? arr.map((o) => `${o.disabled || /taken/.test(o.cls) ? `[已买完]${o.name}` : `${o.name}(${o.size} ${o.price}币)`}`).join('、')
-    : '无';
-  return `金：${fmt(byTier.gold)}｜紫：${fmt(byTier.purple)}｜绿·英雄：${fmt(byTier.hero)}`;
+  const fmt = (arr, max) => {
+    if (!arr.length) return '无';
+    const show = max && arr.length > max ? arr.slice(0, max) : arr;
+    const s = show.map((o) => `${o.disabled || /taken/.test(o.cls) ? `[已买完]${o.name}` : `${o.name}(${o.size} ${o.price}币)`}`).join('、');
+    return max && arr.length > max ? `${s}…共${arr.length}种` : s;
+  };
+  return `金：${fmt(byTier.gold)}｜紫：${fmt(byTier.purple)}｜绿·英雄：${fmt(byTier.hero)}｜蓝：${fmt(byTier.blue, 3)}｜普通：${fmt(byTier.normal, 3)}`;
 }
 
 async function claimCoins(page) {
@@ -316,10 +387,11 @@ const dialogInfo = (page) => page.evaluate(() => {
   };
 });
 
-async function buyOffer(page, target) {
+async function buyOffer(page, target, rt) {
   let totalQty = 0;
   let totalCost = 0;
-  const maxAttempts = Math.min(6, Math.max(1, Number(target.limit) || 1));
+  const unlimited = !(Number(target.limit) > 0) || /不限量/.test(String(target.size || ''));
+  const maxAttempts = unlimited ? 1 : Math.min(6, Math.max(1, Number(target.limit) || 1));
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const st = await readState(page);
@@ -340,6 +412,7 @@ async function buyOffer(page, target) {
       if (!totalQty) return { ok: false, reason: '购买弹窗没弹出来' };
       break;
     }
+    const walletBefore = st.wallet;
 
     // 优先点「最大」（自动取 限购量 与 余额可负担量 的较小值）
     const hasMax = await page.evaluate(() => {
@@ -352,7 +425,17 @@ async function buyOffer(page, target) {
     await page.waitForTimeout(350);
 
     let qty = await readQty(page);
-    if (!hasMax || !(qty > 0)) {
+    if (unlimited) {
+      // 不限量包：绝不按「最大」把余额花光，只买到每轮上限（默认 1 包）
+      const cap = Math.max(1, Math.min(Number((rt && rt.unlimitedBuyQty) || 1), Math.floor(walletBefore / o.price)));
+      if (cap > 0 && qty !== cap) {
+        const input = page.locator('input:visible').first();
+        await input.fill(String(cap)).catch(() => {});
+        await page.waitForTimeout(250);
+        qty = await readQty(page);
+      }
+      if (qty > cap) qty = cap;
+    } else if (!hasMax || !(qty > 0)) {
       // 兜底：按弹窗里的「可购买 N 包」或 限购/余额 算出数量，手动填入
       const info = await dialogInfo(page);
       const capByLimit = o.limit == null ? 999 : o.limit;
@@ -370,22 +453,31 @@ async function buyOffer(page, target) {
       break;
     }
 
-    const info = await dialogInfo(page);
-    const cost = info.total != null ? info.total : qty * o.price;
-
     await page.evaluate(() => document.querySelector('#buySubmit')?.click());
     await page.waitForFunction(() => {
       const b = document.querySelector('#buySubmit');
       return !b || !b.getClientRects().length;
     }, null, { timeout: 8000 }).catch(() => {});
-    await page.waitForTimeout(500);
+    await page.waitForTimeout(400);
+
+    // 以余额是否真的减少来判断买成没买成（限购上限/售罄时点了提交也不会扣钱）
+    let after = null;
+    for (let i = 0; i < 8; i++) {
+      await page.waitForTimeout(350);
+      const now = await readState(page);
+      if (now.wallet !== walletBefore) { after = now; break; }
+    }
     await dismissModals(page);
-
-    totalQty += qty;
-    totalCost += cost;
-    log(`  ✔ 买入【${o.name}】×${qty}，花费 ${cost} 币`);
-
-    if (!hasMax) break;
+    if (!after) {
+      if (!totalQty) return { ok: false, reason: '未扣款（可能已达限购或售罄）' };
+      break;
+    }
+    const actualCost = walletBefore - after.wallet;
+    const boughtQty = (qty > 0 && actualCost === qty * o.price) ? qty : Math.max(1, Math.round(actualCost / o.price));
+    totalQty += boughtQty;
+    totalCost += actualCost;
+    log(`  ✔ 买入【${o.name}】×${boughtQty}，花费 ${actualCost} 币`);
+    if (unlimited) break;
   }
 
   if (!totalQty) return { ok: false, reason: '未买到（可能已售罄或按钮不可用）' };
@@ -396,23 +488,48 @@ async function buyOffer(page, target) {
 // 只点未禁用、文案完全匹配的按钮；已领取/未达等级（按钮 disabled）自然不会动
 async function claimFreePacks(page) {
   const done = [];
-  for (let i = 0; i < 5; i++) {
-    const hit = await page.evaluate(() => {
-      for (const b of document.querySelectorAll('#marketView button')) {
-        if (!b.getClientRects().length || b.disabled) continue;
-        const t = (b.innerText || '').replace(/\s+/g, '');
-        if (t === '一键领取' || t.startsWith('免费领取')) {
-          const name = (b.closest('.offer')?.querySelector('.offer-name')?.innerText || '').trim();
-          b.click();
-          return name || t;
-        }
+  const clickOne = () => page.evaluate(() => {
+    for (const b of document.querySelectorAll('#marketView button')) {
+      if (!b.getClientRects().length || b.disabled) continue;
+      const t = (b.innerText || '').replace(/\s+/g, '');
+      if (t === '一键领取' || t.startsWith('免费领取')) {
+        const name = (b.closest('.offer')?.querySelector('.offer-name')?.innerText || '').trim();
+        b.click();
+        return name || t;
       }
-      return null;
-    });
+    }
+    return null;
+  });
+
+  for (let i = 0; i < 5; i++) {
+    const hit = await clickOne();
     if (!hit) break;
     done.push(hit);
     await page.waitForTimeout(900);
     await dismissModals(page);
+  }
+
+  // 免费基础包是「领取后 5 分钟重置」：如果这轮到得比重置早几秒，等一下再领一次，别漏掉
+  if (!done.length) {
+    const waitMs = await page.evaluate(() => {
+      const t = (document.querySelector('#baseTimer')?.innerText || '').trim();
+      const m = /(\d+):(\d+):(\d+)/.exec(t);
+      if (!m) return 0;
+      const s = Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
+      return s > 0 && s <= 12 ? (s * 1000 + 1200) : 0;
+    });
+    if (waitMs > 0) {
+      log(`  ⏳ 免费基础包还有约 ${Math.round(waitMs / 1000)} 秒重置，等刷新后领…`);
+      await page.waitForTimeout(waitMs);
+      await dismissModals(page);
+      for (let i = 0; i < 3; i++) {
+        const hit = await clickOne();
+        if (!hit) break;
+        done.push(hit);
+        await page.waitForTimeout(900);
+        await dismissModals(page);
+      }
+    }
   }
   return done;
 }
@@ -443,6 +560,19 @@ const packSnap = (page) => page.evaluate(() => {
     const b = q(s);
     return b ? { text: (b.innerText || '').replace(/\s+/g, ' ').trim(), ok: vis(b) && !b.disabled } : null;
   };
+  const trayAll = Array.from(document.querySelectorAll('#tray .tray-pack')).map((el, i) => {
+    const aria = el.getAttribute('aria-label') || '';
+    const mm = /^(.+?)\s*·\s*(\d+)\s*张/.exec(aria);
+    const tm = /×\s*(\d+)/.exec(el.innerText || '');
+    return {
+      i,
+      aria,
+      name: mm ? mm[1].trim() : '',
+      cards: mm ? Number(mm[2]) : 0,
+      n: tm ? Number(tm[1]) : 0,
+      sel: el.getAttribute('aria-selected') === 'true' || /selected|active/.test(String(el.className || '')),
+    };
+  }).filter((x) => x.n > 0);
   return {
     pending: m ? Number(m[1]) : null,
     rv: vis(q('#resultView')),
@@ -453,13 +583,61 @@ const packSnap = (page) => page.evaluate(() => {
     skipOn: q('#skipAnimations')?.getAttribute('aria-checked') === 'true',
     batch: btn('#baseBatchButton'), // 五连抽 / N连抽
     all: btn('#openAllButton'),     // 一键开包（每日限次，用过后显示「今日已用」）
-    tray: Array.from(document.querySelectorAll('#tray .tray-pack')).map((el, i) => ({
-      i,
-      aria: el.getAttribute('aria-label') || '',
-      n: Number((el.innerText || '').replace(/[^\d]/g, '')) || 0,
-    })).filter((x) => x.n > 0),
+    tray: trayAll,
   };
 });
+
+/* ───────────────────────── 主页计数器 / 手动开包检测 ───────────────────────── */
+
+const readHomeCounters = (page) => page.evaluate(() => {
+  const txt = (s) => (document.querySelector(s)?.innerText || '');
+  const om = /已开启\s*([\d,]+)/.exec(txt('#openedCount') + ' ' + txt('#sharedDock'));
+  const pm = /待开\s*(\d+)/.exec(txt('#sharedDock') + ' ' + txt('#homeCount'));
+  const tray = Array.from(document.querySelectorAll('#tray .tray-pack')).map((el) => {
+    const aria = el.getAttribute('aria-label') || '';
+    const mm = /^(.+?)\s*·\s*(\d+)\s*张/.exec(aria);
+    const tm = /×\s*(\d+)/.exec(el.innerText || '');
+    return mm ? { name: mm[1].trim(), cards: Number(mm[2]), n: tm ? Number(tm[1]) : 0, pack: el.getAttribute('data-pack') || '' } : null;
+  }).filter(Boolean);
+  return { total: om ? Number(om[1].replace(/,/g, '')) : null, pending: pm ? Number(pm[1]) : null, tray };
+});
+
+// 两次上线之间（脚本没动手的窗口）开包数变化 → 判定为手动开包；卡数按托盘里各类型张数差额估算
+async function noteOpenedCounters(page, daily) {
+  let snap = null;
+  try { snap = await readHomeCounters(page); } catch (e) { return null; }
+  if (!snap || snap.total == null) return snap;
+  if (daily.openedTotal != null) {
+    const delta = snap.total - daily.openedTotal;
+    if (delta > 0) {
+      daily.manualPacks = (daily.manualPacks || 0) + delta;
+      let est = 0;
+      if (Array.isArray(daily.tray)) {
+        for (const p of daily.tray) {
+          const cur = snap.tray.find((x) => x.name === p.name || (p.pack && x.pack === p.pack));
+          const curN = cur ? cur.n : 0;
+          const drop = (p.n || 0) - curN;
+          if (drop > 0) est += drop * (p.cards || 0);
+        }
+      }
+      daily.manualCards = (daily.manualCards || 0) + est;
+      daily.lastManualAt = Date.now();
+      log(`👀 检测到手动开包 ${delta} 包（${est > 0 ? '约 ' + est + ' 张' : '张数未知'}）`);
+      saveDaily(daily);
+    }
+  }
+  daily.openedTotal = snap.total;
+  return snap;
+}
+
+async function refreshDailyBaseline(page, daily) {
+  try {
+    const snap = await readHomeCounters(page);
+    if (snap && snap.total != null) daily.openedTotal = snap.total;
+    if (snap && Array.isArray(snap.tray)) daily.tray = snap.tray;
+    saveDaily(daily);
+  } catch (e) { /* ignore */ }
+}
 
 // 结果页：不停点「下一张 / 下一包」推进，直到「查看结果」→ 总结层「关闭」
 async function driveResult(page, deadline) {
@@ -493,7 +671,10 @@ async function driveResult(page, deadline) {
   }
 }
 
-async function openPacks(page, budgetMs) {
+async function openPacks(page, budgetMs, opts) {
+  opts = opts || {};
+  const maxCards = opts.maxCards != null ? opts.maxCards : Infinity;
+  const onBatch = typeof opts.onBatch === 'function' ? opts.onBatch : null;
   const deadline = Date.now() + Math.max(5000, budgetMs);
   await gotoHome(page);
   // 打开「跳过动画」
@@ -503,97 +684,122 @@ async function openPacks(page, budgetMs) {
   });
   await page.waitForTimeout(300);
 
-  let batches = 0;
-  let opened = 0;
-  let reason = '';
+  let batches = 0, opened = 0, cards = 0, reason = '', hitLimit = false;
+
+  // 把结果页/总结层处理干净，回到主页可继续开包的状态
+  const settle = async () => {
+    for (let i = 0; i < 6; i++) {
+      const x = await packSnap(page).catch(() => null);
+      if (!x) return;
+      if (x.rv) { await driveResult(page, Math.max(Date.now() + 5000, deadline)); await page.waitForTimeout(200); continue; }
+      if (x.finishVis) { await page.evaluate(() => document.querySelector('#pullFinish')?.click()); await page.waitForTimeout(500); continue; }
+      return;
+    }
+  };
+
   const first = await packSnap(page);
-  if (first.pending == null) return { opened, batches, reason: '读不到待开数量' };
-  if (first.pending <= 0) return { opened, batches, pending: 0 };
+  if (first.pending == null) return { opened, cards, batches, reason: '读不到待开数量', hitLimit };
+  if (first.pending <= 0) return { opened, cards, batches, pending: 0, hitLimit };
 
   while (Date.now() < deadline) {
+    await settle();
     const s = await packSnap(page);
     if (s.pending != null && s.pending <= 0) break;
-    if (s.rv) { await driveResult(page, deadline); await page.waitForTimeout(300); continue; }
-    if (s.finishVis) {
-      await page.evaluate(() => document.querySelector('#pullFinish')?.click());
-      await page.waitForTimeout(700);
-      continue;
-    }
+    const remain = maxCards - cards;
+    if (remain <= 0) { hitLimit = true; reason = '已达今日开卡上限'; break; }
 
-    // 一次开包尝试（没响应时重试，点击可能落在界面切换动画里被吞掉）
-    let acted = false;
-    let stop = false;
-    for (let attempt = 0; attempt < 3 && !acted && !stop; attempt++) {
+    const cands = s.tray.filter((x) => x.n > 0 && x.cards > 0)
+      .sort((a, b) => (Number(b.sel) - Number(a.sel)) || (a.cards - b.cards) || (a.n - b.n));
+    if (!cands.length) { reason = '托盘里没有读到可开的包'; break; }
+
+    let progressed = false;
+
+    // 方式一：选中的托盘包 → 五连抽（每批 5 包，张数确定，好控制额度）
+    for (const tk of cands) {
       if (Date.now() >= deadline) break;
-      const cur = await packSnap(page);
-      if (cur.rv) { await driveResult(page, deadline); acted = true; break; }
-      if (cur.finishVis) { await page.evaluate(() => document.querySelector('#pullFinish')?.click()); await page.waitForTimeout(700); continue; }
-
-      const before = cur.pending;
-      let label = '';
-      if (cur.all && cur.all.ok) {
-        label = '一键开包';
-        await page.evaluate(() => document.querySelector('#openAllButton').click());
-      } else if (cur.batch && cur.batch.ok) {
-        label = cur.batch.text || '连抽';
-        await page.evaluate(() => document.querySelector('#baseBatchButton').click());
-      } else if (cur.tray.length) {
-        // 兜底：选中托盘里有存货的包再点连抽
-        const tk = cur.tray[0];
-        await page.evaluate((i) => document.querySelectorAll('#tray .tray-pack')[i]?.click(), tk.i);
-        await page.waitForTimeout(700);
-        const s2 = await packSnap(page);
-        if (s2.rv) { await driveResult(page, deadline); acted = true; break; }
-        if (s2.batch && s2.batch.ok) {
-          label = s2.batch.text || '连抽';
-          await page.evaluate(() => document.querySelector('#baseBatchButton').click());
-        }
-      }
-      if (!label) {
-        if (attempt === 0) reason = cur.tray.length ? '托盘包选中后连抽按钮不可用' : '没有可用的开包按钮';
-        stop = true;
-        break;
-      }
-
-      // 等结果页/总结层出现，或待开数量变化
+      if (5 * tk.cards > remain) continue;
+      await page.evaluate((i) => {
+        const el = document.querySelectorAll('#tray .tray-pack')[i];
+        if (el) { el.scrollIntoView({ block: 'nearest', inline: 'center' }); el.click(); }
+      }, tk.i);
+      await page.waitForTimeout(650);
+      const s2 = await packSnap(page);
+      if (s2.rv || s2.finishVis) { await settle(); progressed = true; break; }
+      if (!(s2.batch && s2.batch.ok)) continue; // 这个包连抽按钮不可用，换下一种
+      const before = s2.pending;
+      await page.evaluate(() => document.querySelector('#baseBatchButton')?.click());
       let appeared = false;
-      for (let i = 0; i < 35 && Date.now() < deadline; i++) {
-        await page.waitForTimeout(200);
+      for (let i = 0; i < 40 && Date.now() < deadline; i++) {
+        await page.waitForTimeout(180);
         const x = await packSnap(page);
         if (x.rv || x.finishVis || (before != null && x.pending != null && x.pending < before)) { appeared = true; break; }
       }
-      const after = (await packSnap(page)).pending;
-      if (appeared || (before != null && after != null && after < before)) {
+      await settle();
+      const fin = await packSnap(page);
+      const delta = (before != null && fin.pending != null && fin.pending < before) ? before - fin.pending : 0;
+      if (delta > 0 || appeared) {
         batches++;
-        if (appeared) await driveResult(page, deadline);
-        const fin = (await packSnap(page)).pending;
-        if (before != null && fin != null && fin < before) opened += before - fin;
-        acted = true;
-        await page.waitForTimeout(250);
-      } else {
-        // 点了没响应：按退避重试（常见于总结层刚关闭、界面还在切换）
-        await page.waitForTimeout(800 + attempt * 600);
+        const packs = delta > 0 ? delta : 5;
+        opened += packs;
+        const addedCards = packs * tk.cards;
+        cards += addedCards;
+        if (onBatch) { try { onBatch({ packs, cards: addedCards, name: tk.name, cardsPer: tk.cards, pending: fin.pending }); } catch (e) { /* ignore */ } }
+        progressed = true;
+        break;
       }
     }
-    if (stop) break;
-    if (!acted) {
-      if (!reason) reason = '连续点击没有响应（可能界面在切换或有弹窗遮挡）';
+
+    // 方式二：一键开包（只有托盘数量能覆盖全部待开包、且总张数在额度内才用，避免张数算不准/超上限）
+    if (!progressed) {
+      const trayPacks = s.tray.reduce((a, x) => a + x.n, 0);
+      const trayCards = s.tray.reduce((a, x) => a + x.n * x.cards, 0);
+      if (s.all && s.all.ok && s.pending != null && trayPacks >= s.pending && trayCards > 0 && trayCards <= remain) {
+        const before = s.pending;
+        await page.evaluate(() => document.querySelector('#openAllButton')?.click());
+        let appeared = false;
+        for (let i = 0; i < 80 && Date.now() < deadline; i++) {
+          await page.waitForTimeout(250);
+          const x = await packSnap(page);
+          if (x.rv || x.finishVis || (x.pending != null && x.pending < before)) { appeared = true; break; }
+        }
+        await settle();
+        const fin = await packSnap(page);
+        const delta = (fin.pending != null && fin.pending < before) ? before - fin.pending : 0;
+        if (delta > 0 || appeared) {
+          batches++;
+          const packs = delta > 0 ? delta : before;
+          opened += packs;
+          cards += trayCards;
+          if (onBatch) { try { onBatch({ packs, cards: trayCards, name: '一键开包', cardsPer: 0, pending: fin.pending }); } catch (e) { /* ignore */ } }
+          progressed = true;
+        }
+      }
+    }
+
+    if (!progressed) {
+      const fitsAny = cands.some((tk) => 5 * tk.cards <= remain);
+      if (!fitsAny) { hitLimit = true; reason = '剩余开卡额度不够一次五连抽'; }
+      else reason = '连抽按钮不可用（托盘包可能选不中）';
       break;
     }
   }
 
   const fin = await packSnap(page);
-  return { opened, batches, pending: fin.pending, reason };
+  return { opened, cards, batches, pending: fin.pending, reason, hitLimit };
 }
 
 /* ───────────────────────── 一轮完整流程 ───────────────────────── */
 
-async function runCycle() {
+async function runCycle(rt, daily) {
   log('════════════ 本轮开始 ════════════');
   const { ctx, page } = await openGame();
   ACTIVE_CTX = ctx;
   try {
     await ensureLoggedIn(page);
+
+    // 0) 先看主页计数器：两次上线之间（脚本没动手时）开的包判为手动开包，记进今日开卡统计
+    await noteOpenedCounters(page, daily);
+
     await openMarket(page);
 
     let st = await readState(page);
@@ -601,9 +807,9 @@ async function runCycle() {
     log(`货架剩余 ${fmtSec(st.timerSec)}｜代币 ${st.wallet}｜待领取 ${st.pendingCoins ?? '?'}｜待开 ${st.pending} 包`);
     log(`本轮货架 → ${shelfSummary(st.offers)}`);
 
-    // 如果马上要重置（<45 秒），就等刷新后再买，免得买到本轮尾巴、下一轮落空
-    const minWait = Number(config.minShelfWaitSec ?? 45);
-    if (config.alignToShelfReset !== false && st.timerSec != null && st.timerSec <= minWait) {
+    // 如果马上要重置（<minShelfWaitSec 秒），就等刷新后再操作，免得买到本轮尾巴、下一轮落空
+    const minWait = rt.minShelfWaitSec;
+    if (rt.alignToShelfReset && st.timerSec != null && st.timerSec <= minWait) {
       log(`距货架重置只剩 ${st.timerSec} 秒，等刷新后操作…`);
       await sleep((st.timerSec + 4) * 1000);
       await page.waitForFunction(() => document.querySelectorAll('#marketGrid .offer').length > 0, null, { timeout: 15000 }).catch(() => {});
@@ -620,29 +826,51 @@ async function runCycle() {
     st = await readState(page);
     log(claim.claimed ? `💰 领取代币 +${st.wallet - beforeClaim} → 余额 ${st.wallet}` : `💰 暂无可领取代币（余额 ${st.wallet}）`);
 
-    // 2) 可选：顺带领免费包（一键领取 / 免费领取）
-    if (config.claimFreePacks) {
+    // 2) 免费包（基础包 ×5 每 5 分钟重置一次，每轮都领；「一键领取」有就领）
+    if (rt.claimFreePacks) {
       const free = await claimFreePacks(page);
       if (free.length) log(`🎁 免费领取：${free.join('、')}`);
-      else log('🎁 免费包：暂无可领（今天已领过 / 等级还没到）');
+      else log('🎁 免费包：暂无可领（已领过 / 等级还没到）');
       st = await readState(page);
     }
 
     const walletAfterClaim = st.wallet;
 
-    // 3) 买 金 → 紫 → 绿·英雄
-    const targets = pickTargets(st.offers);
-    if (!targets.length) log('🛒 本轮货架没有金色 / 紫色 / 绿色英雄包，不买');
+    // 3) 买包：货架每个周期（15 分钟）只买一次；买哪些包由看板「买包清单」决定
+    const roundId = shelfRoundId(st);
     const bought = [];
-    for (const t of targets) {
-      if (t.disabled) continue;
-      log(`🛒 准备买【${TIER_NAME[tierOf(t)]}】${t.name}（${t.size}，单价 ${t.price}，当前余额 ${(await readState(page)).wallet}）`);
-      try {
-        const r = await buyOffer(page, t);
-        if (r.ok) bought.push(`${t.name}×${r.qty}`);
-        else log(`  ↷ 跳过【${t.name}】：${r.reason}`);
-      } catch (e) {
-        log(`  ✘ 买【${t.name}】出错：${e.message}`);
+    if (rt.buyList && rt.buyList.length === 0) {
+      log('🛒 买包清单为空 → 本轮不买包（可在看板勾选想买的包）');
+    } else if (daily.lastBoughtRound === roundId) {
+      log(`🛒 本期货架已买过（剩余 ${fmtSec(st.timerSec)}）→ 这轮只领币 / 领免费包`);
+    } else {
+      const targets = pickTargets(st.offers, rt);
+      if (!targets.length) {
+        log(`🛒 本轮货架没有勾选的可买包（清单 ${rt.buyList ? rt.buyList.length + ' 种' : '默认 金/紫/英雄'}）`);
+        daily.lastBoughtRound = roundId;
+        saveDaily(daily);
+      } else {
+        let onlyCoinsBlocked = true; // 全是“代币不足”时，下一轮再来试同一货架
+        for (const t of targets) {
+          if (t.disabled) continue;
+          log(`🛒 准备买【${TIER_NAME[tierOf(t)] || tierOf(t) || '?'}】${t.name}（${t.size}，单价 ${t.price}，当前余额 ${(await readState(page)).wallet}）`);
+          try {
+            const r = await buyOffer(page, t, rt);
+            if (r.ok) bought.push(`${t.name}×${r.qty}`);
+            else log(`  ↷ 跳过【${t.name}】：${r.reason}`);
+          } catch (e) {
+            log(`  ✘ 买【${t.name}】出错：${e.message}`);
+          }
+        }
+        // 只要买成过，本期货架就算处理完（不再重复买）；一个都没买成且只是代币不够 → 留给下一轮再试
+        const nowWallet = (await readState(page)).wallet;
+        const allFailedByCoins = !bought.length && targets.length > 0 && targets.every((t) => t.disabled || nowWallet < t.price);
+        if (allFailedByCoins) {
+          log('🛒 代币暂时不够，下一轮（约 5 分钟后）再试本期货架');
+        } else {
+          daily.lastBoughtRound = roundId;
+          saveDaily(daily);
+        }
       }
     }
 
@@ -653,45 +881,78 @@ async function runCycle() {
     log(`📋 本轮结果：领 +${walletAfterClaim - beforeClaim}｜买 ${bought.length ? bought.join('、') : '无'}｜花费 ${spent > 0 ? spent : 0}｜余额 ${st.wallet}｜待开 ${st.pending} 包`);
     log(`🔎 买后货架 → ${shelfSummary(st.offers)}`);
 
-    // 5) 开包（可选；放在买完之后，且给下一次抢货架留出余量）
-    if (config.openPacks !== false) {
-      let budgetMs = Number(config.openPacksMaxSeconds ?? 300) * 1000;
-      if (config.alignToShelfReset !== false && st.timerSec != null) {
-        const untilResetMs = (st.timerSec - (Date.now() - timerReadAt) / 1000 - 25) * 1000; // 留 25 秒余量
-        budgetMs = Math.min(budgetMs, Math.max(0, untilResetMs));
-      }
-      if (budgetMs >= 10000) {
-        const openStart = Date.now();
-        try {
-          const r = await openPacks(page, budgetMs);
-          const sec = Math.round((Date.now() - openStart) / 1000);
-          if (r.batches > 0) {
-            log(`📦 开包：开了 ${r.opened} 包（${r.batches} 批，耗时 ${sec} 秒）｜剩余待开 ${r.pending ?? '?'} 包${r.reason ? '｜' + r.reason : ''}`);
-          } else if (r.pending === 0) {
-            log('📦 无待开的包');
-          } else {
-            log(`📦 本轮没开成包（${r.reason || '无可开内容'}，剩 ${r.pending ?? '?'} 包）`);
-          }
-        } catch (e) {
-          log(`📦 开包出错：${e.message}`);
-        }
+    // 5) 自动开卡（看板可开关；默认关，留给用户自己开；开启后只在每日上限内开，按包的实际张数记账）
+    if (rt.autoOpen) {
+      daily = loadDaily();
+      let used = (daily.botCards || 0) + (daily.manualCards || 0);
+      let remaining = rt.dailyCardLimit - used;
+      if (remaining <= 0) {
+        log(`📦 今日开卡已达上限：${used}/${rt.dailyCardLimit} 张 → 不自动开卡`);
       } else {
-        log('📦 离货架重置太近，本轮跳过开包');
+        let budgetMs = rt.openPacksMaxSeconds * 1000;
+        if (rt.alignToShelfReset && st.timerSec != null) {
+          const untilResetMs = (st.timerSec - (Date.now() - timerReadAt) / 1000 - 25) * 1000; // 留 25 秒余量
+          budgetMs = Math.min(budgetMs, Math.max(0, untilResetMs));
+        }
+        if (budgetMs >= 10000) {
+          const openStart = Date.now();
+          try {
+            const r = await openPacks(page, budgetMs, {
+              maxCards: remaining,
+              onBatch: (b) => {
+                daily.botPacks = (daily.botPacks || 0) + b.packs;
+                daily.botCards = (daily.botCards || 0) + b.cards;
+                saveDaily(daily);
+              },
+            });
+            const sec = Math.round((Date.now() - openStart) / 1000);
+            const usedNow = (daily.botCards || 0) + (daily.manualCards || 0);
+            if (r.batches > 0) {
+              log(`📦 开卡：${r.opened} 包 / ${r.cards} 张｜今日 ${usedNow}/${rt.dailyCardLimit} 张｜剩余待开 ${r.pending ?? '?'} 包｜耗时 ${sec} 秒${r.reason ? '｜' + r.reason : ''}`);
+            } else if (r.pending === 0) {
+              log('📦 无待开的包');
+            } else {
+              log(`📦 本轮没开成卡（${r.reason || '无可开内容'}，剩 ${r.pending ?? '?'} 包）`);
+            }
+          } catch (e) {
+            log(`📦 自动开卡出错：${e.message}`);
+          }
+        } else {
+          log('📦 离货架重置太近，本轮跳过自动开卡');
+        }
       }
     }
 
-    // 6) 下一次运行时间：对齐下一次货架重置（+4 秒缓冲）
-    let nextMs = INTERVAL_MS;
-    const remainSec = st.timerSec != null ? st.timerSec - (Date.now() - timerReadAt) / 1000 : null;
-    if (config.alignToShelfReset !== false && remainSec != null && remainSec > 0 && remainSec <= INTERVAL_MS / 1000 + 60) {
-      nextMs = (remainSec + 4) * 1000;
-    }
-    log(`⏭ 下次上线：${fmtTime(Date.now() + nextMs)}（约 ${Math.round(nextMs / 60000)} 分钟后）`);
-    return nextMs;
+    // 记录本轮的托盘/已开启包数基线，供下一轮判断手动开包
+    await refreshDailyBaseline(page, daily);
+
+    // 6) 下一次运行时间：5 分钟节拍，对齐货架重置（重置后第 4 秒起，每 5 分钟一轮）
+    const waitMs = nextTickWaitMs(st.timerSec, Date.now() - timerReadAt, rt);
+    log(`⏭ 下次上线：${fmtTime(Date.now() + waitMs)}（约 ${Math.max(1, Math.round(waitMs / 60000))} 分钟后）`);
+    return waitMs;
   } finally {
     ACTIVE_CTX = null;
     await ctx.close().catch(() => {});
   }
+}
+
+// 货架周期标识（同一轮货架只买一次）
+function shelfRoundId(st) {
+  if (st.timerSec == null) return 'r' + Math.floor(Date.now() / 60000);
+  return 'r' + Math.round((Date.now() + st.timerSec * 1000) / 60000);
+}
+
+// 下一次运行等待：对齐「货架重置后第 4 秒」，之后每 tick 秒一轮
+function nextTickWaitMs(timerSec, elapsedMs, rt) {
+  const tick = Math.max(60, Number(rt.tickSeconds) || 300);
+  const shelf = rt.shelfPeriodMinutes * 60;
+  if (timerSec == null) return tick * 1000;
+  const remain = timerSec - elapsedMs / 1000; // 距下次货架重置还有多少秒
+  if (remain < -120) return tick * 1000;
+  const tCur = shelf - Math.max(0, Math.min(shelf, remain)); // 距上次货架重置过了多少秒
+  let w = ((4 - tCur) % tick + tick) % tick;
+  if (w < 15) w += tick; // 太赶就跳过这一拍，避免上一轮刚结束又立刻开会话
+  return Math.round(w * 1000);
 }
 
 /* ───────────────────────── 停止信号：外部写 stop.flag 即可优雅退出 ───────────────────────── */
@@ -721,7 +982,8 @@ setInterval(async () => {
     }
     let code = 0;
     try {
-      await runCycle();
+      const rt = loadRuntime();
+      await runCycle(rt, loadDaily());
     } catch (e) {
       log(`❌ 执行失败：${e && e.message ? e.message : e}`);
       code = 1;
@@ -729,12 +991,25 @@ setInterval(async () => {
     process.exit(code);
   }
   acquireLock();
+  const die = (label) => (e) => {
+    log(`❌ ${label}：${e && e.stack ? e.stack : e}`);
+    beat('crash');
+    releaseLock();
+    process.exit(1); // 退出后由看板服务看门狗自动拉起
+  };
+  process.on('unhandledRejection', die('未处理的 Promise 异常'));
+  process.on('uncaughtException', die('未捕获异常'));
   try {
-    log(`🤖 自动领币 + 购包 已启动：每轮约 ${config.intervalMinutes} 分钟（${config.alignToShelfReset !== false ? '对齐货架重置' : '固定间隔'}）`);
+    const first = loadRuntime();
+    log(`🤖 自动领币 + 领免费包 + 购包 已启动：每 ${Math.round(first.tickSeconds / 60)} 分钟一轮（货架 ${first.shelfPeriodMinutes} 分钟重置后买一次）；`
+      + `买包清单：${first.buyList ? first.buyList.length + ' 种' : '默认 金/紫/英雄'}；自动开卡：${first.autoOpen ? '开（每日上限 ' + first.dailyCardLimit + ' 张）' : '关'}`);
     while (true) {
-      let waitMs = INTERVAL_MS;
+      let waitMs = 5 * 60 * 1000;
+      let rt = loadRuntime(); // 每轮重读配置/看板设置，改完下一轮生效
       try {
-        waitMs = await runCycle();
+        beat('cycle-start');
+        waitMs = await runCycle(rt, loadDaily());
+        beat('cycle-end');
       } catch (e) {
         if (STOPPING) { releaseLock(); process.exit(0); }
         log(`❌ 本轮失败：${e && e.message ? e.message : e}`);

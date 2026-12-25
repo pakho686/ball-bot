@@ -11,5 +11,21 @@ _gh/
 _stage/
 _unzip/
 *.png
+*.bak-*
+
+# 临时诊断脚本 / 输出 / 分享打包目录 / 云端运行状态
+_diag*
+_ui*
+_uitest.js
+_test*
+share/
+ball-bot-share.zip
+cloudapp/logs/
+cloudapp/profile/
+cloudapp/settings.json
+cloudapp/daily-open.json
+cloudapp/heartbeat.json
+cloudapp/settings.json.tmp
+.wbapp_*.genie
 
 .workbuddy/

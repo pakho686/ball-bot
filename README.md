@@ -62,6 +62,7 @@
 
 - **云服务器（推荐）**：把整个文件夹或 `cloud\bot-cloud.zip` 传到服务器，进项目目录执行 `bash cloud/deploy.sh`（Docker 常驻，重启自启）。
 - **GitHub Actions（免费）**：把项目推到 GitHub 仓库，在 Secrets 里配 `BOT_USER` / `BOT_PASS`，Actions 每 15 分钟自动跑一轮。
+- **WorkBuddy 云端应用（已上线，推荐）**：`cloudapp\` 是打包成单端口 HTTP 服务的云端版（内置 `playwright-core`、自动用沙箱自带的 `/usr/bin/google-chrome`、看板带启停按钮）。看板地址：<https://ball-bot-console.app.workbuddy.host/?sharecode=TLCZMUMYD3> 。重新部署：在对话里说“更新发布”即可；本地旧方案请先停止，避免同账号双开。
 
 详细步骤、国内镜像加速、两种方案对比见 `cloud\README.md`。
 

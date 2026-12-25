@@ -1,0 +1,25 @@
+name: keepalive
+
+# 只做一件事：每 5 分钟访问云端看板的 /healthz，让 WorkBuddy 云沙箱保持活跃，
+# 避免空闲被挂起导致半夜挂机停摆。不登录游戏、不碰账号、不需要任何密钥。
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Ping dashboard health endpoint
+        run: |
+          for i in 1 2; do
+            code=$(curl -sS -o /dev/null -m 25 -w '%{http_code}' https://ball-bot-console.app.workbuddy.host/healthz || true)
+            echo "healthz -> $code"
+            [ "$code" = "200" ] && break
+            sleep 5
+          done
