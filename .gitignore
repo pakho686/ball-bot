@@ -32,3 +32,4 @@ cloudapp/settings.json.tmp
 
 # 云端应用目录（含账号密码与 sharecode，绝不能进仓库）
 cloudapp/
+*.miora

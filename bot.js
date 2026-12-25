@@ -70,7 +70,9 @@ function loadRuntime() {
 function beat(step) {
   try { fs.writeFileSync(HEARTBEAT_FILE, JSON.stringify({ at: Date.now(), pid: process.pid, step })); } catch (e) { /* ignore */ }
 }
-const todayStr = (d = new Date()) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+// 游戏每日 0 点（北京时间 UTC+8）重置，按北京时间算“今天”，别用机器本地时区
+const bjToday = (ms = Date.now()) => new Date(ms + 8 * 3600 * 1000).toISOString().slice(0, 10);
+const todayStr = () => bjToday();
 function saveDaily(d) {
   d.updatedAt = Date.now();
   try { fs.writeFileSync(DAILY_FILE, JSON.stringify(d, null, 2)); } catch (e) { /* ignore */ }
@@ -83,6 +85,7 @@ function loadDaily() {
     d = {
       date: today,
       botPacks: 0, botCards: 0, manualPacks: 0, manualCards: 0,
+      gameCards: null, gameGoal: null, gameAt: null, cards: 0, limit: null,
       openedTotal: d && d.openedTotal != null ? d.openedTotal : null,
       tray: d && Array.isArray(d.tray) ? d.tray : null,
       lastBoughtRound: null, lastManualAt: null,
@@ -90,6 +93,24 @@ function loadDaily() {
     saveDaily(d);
   }
   return d;
+}
+
+// 游戏内「传奇心愿 → 每日传奇」读到的今日开卡数（服务端权威值）写入 daily
+// gd = { count, goal }；count=今日已开张数，goal=每日目标/上限（1888）
+function applyGameDaily(daily, gd, logIt) {
+  if (!gd || gd.count == null) return false;
+  const prev = daily.gameCards;
+  daily.gameCards = gd.count;
+  daily.gameGoal = gd.goal || daily.gameGoal || daily.limit || null;
+  daily.gameAt = Date.now();
+  daily.cards = gd.count;
+  if (daily.gameGoal) daily.limit = daily.gameGoal;
+  daily.manualCards = Math.max(0, gd.count - (daily.botCards || 0));
+  saveDaily(daily);
+  if (logIt) {
+    log(`🃏 游戏内今日开卡：${gd.count}/${gd.goal ?? '?'} 张（传奇心愿 → 每日传奇${prev == null ? '' : '，上轮 ' + prev + ' 张'}）`);
+  }
+  return true;
 }
 
 /* ───────────────────────── 日志 ───────────────────────── */
@@ -552,6 +573,39 @@ async function gotoHome(page) {
   await page.waitForTimeout(500);
 }
 
+// 读游戏内「传奇心愿 → 每日传奇」的今日开卡数（服务端权威值）：
+// 主页 #legendWishButton → dialog#legendWishSheet → .dl-strip .dl-count 文本「每日传奇 · 1289/1888 张」
+async function readDailyLegend(page) {
+  try {
+    await gotoHome(page);
+    let ok = await page.waitForFunction(() => !!document.querySelector('#legendWishButton'), null, { timeout: 6000 }).then(() => true).catch(() => false);
+    if (!ok) return null;
+    await page.evaluate(() => { const b = document.querySelector('#legendWishButton'); if (b) b.click(); });
+    ok = await page.waitForFunction(() => { const s = document.querySelector('#legendWishSheet'); return !!(s && s.open && s.querySelector('.dl-count')); }, null, { timeout: 6000 }).then(() => true).catch(() => false);
+    if (!ok) {
+      await page.evaluate(() => { const s = document.querySelector('#legendWishSheet'); if (s && s.open) s.close(); }).catch(() => {});
+      return null;
+    }
+    await page.waitForTimeout(300);
+    const raw = await page.evaluate(() => {
+      const s = document.querySelector('#legendWishSheet');
+      return s ? (s.querySelector('.dl-strip .dl-count')?.innerText || s.querySelector('.dl-count')?.innerText || '') : '';
+    });
+    const m = /(\d[\d,]*)\s*\/\s*(\d[\d,]*)\s*张/.exec(raw || '');
+    // 关掉弹窗（点关闭按钮，兜底 dialog.close）
+    await page.evaluate(() => {
+      const s = document.querySelector('#legendWishSheet');
+      if (s && s.open) { const c = s.querySelector('.cw-close'); if (c) c.click(); if (s.open) s.close(); }
+    }).catch(() => {});
+    await page.waitForTimeout(350);
+    if (!m) return null;
+    return { count: Number(m[1].replace(/,/g, '')), goal: Number(m[2].replace(/,/g, '')) };
+  } catch (e) {
+    try { await page.evaluate(() => { const s = document.querySelector('#legendWishSheet'); if (s && s.open) s.close(); }); } catch (_) { /* ignore */ }
+    return null;
+  }
+}
+
 const packSnap = (page) => page.evaluate(() => {
   const q = (s) => document.querySelector(s);
   const vis = (el) => !!(el && el.getClientRects().length && !el.closest('[hidden]'));
@@ -800,6 +854,11 @@ async function runCycle(rt, daily) {
     // 0) 先看主页计数器：两次上线之间（脚本没动手时）开的包判为手动开包，记进今日开卡统计
     await noteOpenedCounters(page, daily);
 
+    // 0.5) 游戏内「传奇心愿 → 每日传奇」：读今日开卡 x/1888 张（服务端权威值），覆盖本地估算
+    const gd = await readDailyLegend(page);
+    if (gd) applyGameDaily(daily, gd, true);
+    else log('🃏 没读到游戏内今日开卡数（传奇心愿弹窗未出现），沿用本地统计/上次读数');
+
     await openMarket(page);
 
     let st = await readState(page);
@@ -884,10 +943,13 @@ async function runCycle(rt, daily) {
     // 5) 自动开卡（看板可开关；默认关，留给用户自己开；开启后只在每日上限内开，按包的实际张数记账）
     if (rt.autoOpen) {
       daily = loadDaily();
-      let used = (daily.botCards || 0) + (daily.manualCards || 0);
-      let remaining = rt.dailyCardLimit - used;
+      const usedFromGame = daily.gameCards != null;
+      const used = usedFromGame ? daily.gameCards : ((daily.botCards || 0) + (daily.manualCards || 0));
+      // 上限取看板设置和游戏内目标里较小的那个
+      const cap = Math.min(rt.dailyCardLimit, daily.gameGoal || rt.dailyCardLimit);
+      let remaining = cap - used;
       if (remaining <= 0) {
-        log(`📦 今日开卡已达上限：${used}/${rt.dailyCardLimit} 张 → 不自动开卡`);
+        log(`📦 今日开卡已达上限：${used}/${cap} 张 → 不自动开卡`);
       } else {
         let budgetMs = rt.openPacksMaxSeconds * 1000;
         if (rt.alignToShelfReset && st.timerSec != null) {
@@ -906,13 +968,21 @@ async function runCycle(rt, daily) {
               },
             });
             const sec = Math.round((Date.now() - openStart) / 1000);
-            const usedNow = (daily.botCards || 0) + (daily.manualCards || 0);
+            const usedNow = Math.max(daily.gameCards != null ? daily.gameCards : 0, (daily.botCards || 0) + (daily.manualCards || 0));
             if (r.batches > 0) {
-              log(`📦 开卡：${r.opened} 包 / ${r.cards} 张｜今日 ${usedNow}/${rt.dailyCardLimit} 张｜剩余待开 ${r.pending ?? '?'} 包｜耗时 ${sec} 秒${r.reason ? '｜' + r.reason : ''}`);
+              log(`📦 开卡：${r.opened} 包 / ${r.cards} 张｜今日 ${usedNow}/${cap} 张｜剩余待开 ${r.pending ?? '?'} 包｜耗时 ${sec} 秒${r.reason ? '｜' + r.reason : ''}`);
             } else if (r.pending === 0) {
               log('📦 无待开的包');
             } else {
               log(`📦 本轮没开成卡（${r.reason || '无可开内容'}，剩 ${r.pending ?? '?'} 包）`);
+            }
+            // 开完再读一次游戏内今日开卡数，校准（含本脚本刚开的）
+            if (r.batches > 0) {
+              const gd2 = await readDailyLegend(page);
+              if (gd2) {
+                applyGameDaily(daily, gd2, false);
+                log(`🃏 游戏内今日开卡：${gd2.count}/${gd2.goal ?? cap} 张（开卡后校准）`);
+              }
             }
           } catch (e) {
             log(`📦 自动开卡出错：${e.message}`);
